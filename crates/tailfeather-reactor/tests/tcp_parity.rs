@@ -62,6 +62,11 @@ async fn exchange<'a, C: Clock, B: PacketQueue<8>>(
                 stream.remote_endpoint(),
                 Some("100.64.0.2:2222".parse().unwrap())
             );
+            assert!(
+                stream
+                    .transport_metrics()
+                    .is_some_and(|m| m.congestion_window > 0)
+            );
             let send = async {
                 let mut writer = &stream;
                 writer.write_all(&[42; 8192]).await.unwrap();

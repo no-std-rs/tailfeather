@@ -13,8 +13,8 @@ published crate. Nothing changes on the wire: these are sender-side TCP
 behaviours that any peer, including the official client's gVisor stack, sees
 as ordinary TCP.
 
-Local changes, all in `src/socket/tcp.rs` and
-`src/socket/tcp/congestion/reno.rs`:
+Local changes, all in `src/socket/tcp.rs`, `src/socket/tcp/congestion.rs`,
+and `src/socket/tcp/congestion/reno.rs`:
 
 - The congestion window bounds the data in flight. Upstream subtracted only
   what the current dispatch would send, so a sender kept transmitting until
@@ -35,6 +35,13 @@ Local changes, all in `src/socket/tcp.rs` and
   Slow start credits every acknowledged byte, as Linux does: receivers that
   coalesce segments send stretch ACKs, and RFC 3465's two-segment cap made
   the ramp additive. The initial window is RFC 6928's.
+- SYN/SYN-ACK retransmission timeouts (`State::SynSent | State::SynReceived`)
+  invoke `Controller::on_syn_retransmit` instead of `on_retransmit`: Reno
+  starts data transmission at one MSS per RFC 5681 without installing a tiny
+  `ssthresh`, so the first data ACKs still slow-start instead of creeping in
+  congestion avoidance.
+- `Socket::transport_metrics` returns a read-only `TransportMetrics` snapshot
+  of congestion window, `ssthresh`, peer window, queue depths, and RTT/RTO.
 
 `test_fast_retransmit_after_triple_duplicate_ack` now expects one
 retransmitted segment. `test_fast_retransmit_partial_ack_retransmits_next_hole`

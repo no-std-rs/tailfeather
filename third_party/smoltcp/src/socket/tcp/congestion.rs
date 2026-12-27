@@ -22,6 +22,11 @@ pub(super) trait Controller {
 
     fn on_retransmit(&mut self, now: Instant) {}
 
+    /// A SYN timeout precedes any evidence of data-path congestion.
+    fn on_syn_retransmit(&mut self, now: Instant) {
+        self.on_retransmit(now);
+    }
+
     fn on_duplicate_ack(&mut self, now: Instant) {}
 
     fn pre_transmit(&mut self, now: Instant) {}
