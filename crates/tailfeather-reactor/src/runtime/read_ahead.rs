@@ -67,7 +67,7 @@ impl<const N: usize> ReadAhead<N> {
                 waker.wake();
             }
             if self.closed.get().is_some() {
-                return core::future::pending().await;
+                core::future::pending::<()>().await;
             }
         }
     }
