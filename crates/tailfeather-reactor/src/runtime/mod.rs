@@ -205,22 +205,34 @@ pub struct Config<'a> {
     pub peer_api_ipv6: bool,
 }
 
+/// Full-size TLS records plus the TLS 1.3 record overhead.
+const TLS_READ_BUFFER: usize = 16 * 1024 + 512;
+/// Writes are fragmented, so control and DERP do not need a second 16 KiB buffer.
+const TLS_WRITE_BUFFER: usize = 2 * 1024;
+#[cfg(feature = "tls")]
+const _: () = {
+    assert!(TLS_READ_BUFFER == tailfeather::control::tls::TLS_READ_BUFFER);
+    assert!(TLS_WRITE_BUFFER == tailfeather::control::tls::TLS_WRITE_BUFFER);
+};
+
 /// Caller-owned transport and TLS buffers for one control or DERP connection.
 pub struct LinkBuffers {
+    #[cfg(feature = "tls")]
     pub rsa: tailfeather::control::tls::RsaWorkspace,
     pub tcp_rx: [u8; 4096],
     pub tcp_tx: [u8; 4096],
-    pub tls_rx: [u8; tailfeather::control::tls::TLS_READ_BUFFER],
-    pub tls_tx: [u8; tailfeather::control::tls::TLS_WRITE_BUFFER],
+    pub tls_rx: [u8; TLS_READ_BUFFER],
+    pub tls_tx: [u8; TLS_WRITE_BUFFER],
 }
 impl LinkBuffers {
     pub const fn new() -> Self {
         Self {
+            #[cfg(feature = "tls")]
             rsa: tailfeather::control::tls::RsaWorkspace::new(),
             tcp_rx: [0; 4096],
             tcp_tx: [0; 4096],
-            tls_rx: [0; tailfeather::control::tls::TLS_READ_BUFFER],
-            tls_tx: [0; tailfeather::control::tls::TLS_WRITE_BUFFER],
+            tls_rx: [0; TLS_READ_BUFFER],
+            tls_tx: [0; TLS_WRITE_BUFFER],
         }
     }
 }

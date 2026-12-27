@@ -34,7 +34,7 @@ zeroize           = { version = "1.8", default-features = false }
 heapless = "0.9"
 
 # --- HTTP/2 ---
-micro-h2 = "=0.2.0"
+micro-h2 = "0.2"
 
 # --- internal ---
 tailfeather = { path = "crates/tailfeather", version = "0.0.1" }

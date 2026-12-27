@@ -1068,7 +1068,6 @@ dependencies = [
  "p256",
  "p384",
  "sha2",
- "smoltcp",
  "subtle",
  "wirefeather",
  "x25519-dalek",
