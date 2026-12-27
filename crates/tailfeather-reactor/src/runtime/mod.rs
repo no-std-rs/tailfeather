@@ -908,6 +908,12 @@ impl<P: Network, S: State, const PEERS: usize, const A: usize> PacketIo
 mod tests {
     use super::*;
 
+    /// Pin a large test future on the heap so debug builds do not overflow
+    /// smaller default test thread stacks (such as Windows' 1 MiB limit).
+    fn heap_pin<F>(future: F) -> core::pin::Pin<std::boxed::Box<F>> {
+        std::boxed::Box::pin(future)
+    }
+
     pub(super) struct PendingStream;
     impl embedded_io_async::ErrorType for PendingStream {
         type Error = core::convert::Infallible;
@@ -1143,7 +1149,7 @@ mod tests {
                 // an inbound-only peer cannot appear there before its SYN.
                 let device = ActiveDevice(std::vec![Ipv4Addr::new(100, 64, 0, 3)]);
                 let reactor = Reactor::with_clock(&network);
-                let mut packets = std::boxed::Box::pin(runtime.packets(&device, &reactor));
+                let mut packets = heap_pin(runtime.packets(&device, &reactor));
                 let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
                 for tick in 0..=2 {
                     network.0.set(tick * 100);
@@ -1232,7 +1238,7 @@ mod tests {
                     Runtime::<_, _, 16, 4>::new(config, &mut node, &network, &state).unwrap();
                 let device = ActiveDevice((11..=17).map(|n| Ipv4Addr::new(100, 64, 0, n)).collect());
                 let reactor = Reactor::with_clock(&network);
-                let mut packets = std::boxed::Box::pin(runtime.packets(&device, &reactor));
+                let mut packets = heap_pin(runtime.packets(&device, &reactor));
                 let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
                 for tick in 0..8 {
                     network.0.set(tick * 100);
@@ -1282,7 +1288,7 @@ mod tests {
                 let mut storage = crate::tcp::Storage::<4, 512>::new();
                 let tcp = Tcp::new(crate::tcp::NetStack::<4, 2>::with_storage(1, &mut storage));
                 let mut buffers = Buffers::new();
-                let mut future = std::boxed::Box::pin(runtime.run(&tcp, &mut buffers));
+                let mut future = heap_pin(runtime.run(&tcp, &mut buffers));
                 struct WakeCount(std::sync::atomic::AtomicUsize);
                 impl std::task::Wake for WakeCount {
                     fn wake(self: std::sync::Arc<Self>) {
@@ -1372,8 +1378,7 @@ mod tests {
                         failure,
                     };
                     let mut buffers = Buffers::new();
-                    let mut future =
-                        std::boxed::Box::pin(runtime.run_device(&device, &mut buffers));
+                    let mut future = heap_pin(runtime.run_device(&device, &mut buffers));
                     let result = future.as_mut().poll(&mut cx);
                     if let Some(error) = failure {
                         assert_eq!(result, core::task::Poll::Ready(Err(error)));
@@ -1459,7 +1464,7 @@ mod tests {
         }
         let device = ActiveDevice(std::vec![]);
         let reactor = Reactor::with_clock(&network);
-        let mut packets = std::boxed::Box::pin(runtime.packets(&device, &reactor));
+        let mut packets = heap_pin(runtime.packets(&device, &reactor));
         let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
         assert!(packets.as_mut().poll(&mut cx).is_pending());
         // The relay writer now drains its existing burst. No network, TLS,
@@ -1567,7 +1572,7 @@ mod tests {
         // An IPv4-only device never sees IPv6.
         deliver(&genuine);
         let device = ActiveDevice(std::vec![]);
-        let mut packets = std::boxed::Box::pin(runtime.packets(&device, &reactor));
+        let mut packets = heap_pin(runtime.packets(&device, &reactor));
         assert!(packets.as_mut().poll(&mut cx).is_pending());
         assert!(runtime.delivered.try_receive().is_err());
         drop(packets);
@@ -1578,7 +1583,7 @@ mod tests {
         deliver(&packet(theirs, "fd7a:115c:a1e0::4".parse().unwrap()));
         deliver(&genuine);
         let device = DualStackDevice(RefCell::new(std::vec::Vec::new()));
-        let mut packets = std::boxed::Box::pin(runtime.packets(&device, &reactor));
+        let mut packets = heap_pin(runtime.packets(&device, &reactor));
         assert!(packets.as_mut().poll(&mut cx).is_pending());
         assert_eq!(&*device.0.borrow(), &[Some(own)]);
         assert_eq!(
@@ -1664,7 +1669,7 @@ mod tests {
         runtime.enqueue(Some(NodeAction::Derp(command(1000, 11))));
         let device = ActiveDevice(std::vec![]);
         let reactor = Reactor::with_clock(&network);
-        let mut packets = std::boxed::Box::pin(runtime.packets(&device, &reactor));
+        let mut packets = heap_pin(runtime.packets(&device, &reactor));
         let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
         assert!(packets.as_mut().poll(&mut cx).is_pending());
         assert_eq!(&*network.1.borrow(), &[udp]);
@@ -1745,7 +1750,7 @@ mod tests {
         }
         let device = ActiveDevice(std::vec![]);
         let reactor = Reactor::with_clock(&network);
-        let mut packets = std::boxed::Box::pin(runtime.packets(&device, &reactor));
+        let mut packets = heap_pin(runtime.packets(&device, &reactor));
         let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
         assert!(packets.as_mut().poll(&mut cx).is_pending());
         assert_eq!(runtime.actions.borrow().len(), 6);
