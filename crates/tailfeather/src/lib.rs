@@ -25,6 +25,7 @@
 // Cargo-universe copy whose types (and feature set) differ.
 pub use critical_section;
 pub use embedded_io_async;
+#[cfg(feature = "embedded-tls")]
 pub use embedded_tls;
 
 #[cfg(test)]
@@ -34,6 +35,7 @@ pub mod control;
 pub mod derp;
 pub mod disco;
 pub mod keys;
+#[cfg(feature = "local-tcp")]
 pub mod local_tcp;
 pub mod netmap;
 pub mod node;
@@ -42,6 +44,7 @@ pub mod state;
 pub mod stun;
 pub mod time;
 
+#[cfg(feature = "embedded-tls")]
 mod unicode_normalization;
 
 pub use micro_h2 as http2;

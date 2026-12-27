@@ -22,7 +22,7 @@ embedded-io-async = { version = "0.6", default-features = false }
 ed25519-dalek = { version = "2.2", default-features = false, features = ["zeroize"] }
 heapless = "0.9"
 rand_core = { version = "0.6", default-features = false }
-tailfeather = { path = "../tailfeather", version = "0.0.1", default-features = false, features = ["ssh-policy"] }
+tailfeather = { path = "../tailfeather", version = "0.0.1", default-features = false, features = ["local-tcp", "ssh-policy"] }
 zeroize = { version = "1.8", default-features = false }
 # This server-only release shares the existing crypto versions. No OS RNG,
 # allocator, AES, RSA, PQ KEX, client implementation, or executor is pulled in.
@@ -31,3 +31,4 @@ zssh = { path = "../../third_party/zssh", version = "=0.4.2" }
 [dev-dependencies]
 embedded-io-async = { version = "0.6", features = ["std"] }
 rand_chacha = "=0.3.1"
+tailfeather = { path = "../tailfeather", version = "0.0.1", default-features = false, features = ["embedded-tls", "local-tcp", "ssh-policy"] }

@@ -21,7 +21,7 @@ peer-names = ["tailfeather/peer-names"]
 hosted-policy = ["tailfeather/hosted-policy"]
 accelerated-crypto = ["tailfeather/accelerated-crypto"]
 std = ["alloc", "ipv6", "dep:tokio", "dep:quinn-udp", "dep:tokio-rustls", "dep:webpki-roots", "dep:getrandom", "dep:tempfile", "critical-section/std", "embedded-io-async/std", "dep:rustix"]
-tls = ["dep:embedded-tls"]
+tls = ["dep:embedded-tls", "tailfeather/embedded-tls"]
 embassy = ["dep:embassy-time", "dep:embassy-net", "tls", "dep:rand_core"]
 
 [dependencies]

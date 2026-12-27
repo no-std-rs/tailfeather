@@ -14,6 +14,7 @@ pub mod hostinfo;
 pub mod json;
 pub mod map;
 pub mod register;
+#[cfg(feature = "embedded-tls")]
 pub mod tls;
 pub mod transport;
 
