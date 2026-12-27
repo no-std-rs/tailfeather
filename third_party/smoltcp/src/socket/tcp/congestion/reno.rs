@@ -14,9 +14,14 @@ pub struct Reno {
     rwnd: usize,
     /// Bytes acknowledged since the window last grew in congestion avoidance.
     acked: usize,
+    syn_lost: bool,
 }
 
 impl Reno {
+    pub(crate) fn slow_start_threshold(&self) -> usize {
+        self.ssthresh
+    }
+
     pub fn new() -> Self {
         Reno {
             cwnd: 1024 * 2,
@@ -24,6 +29,7 @@ impl Reno {
             ssthresh: usize::MAX,
             rwnd: 64 * 1024,
             acked: 0,
+            syn_lost: false,
         }
     }
 }
@@ -50,6 +56,15 @@ impl Controller for Reno {
         self.cwnd = self.cwnd.min(self.rwnd).max(self.min_cwnd);
     }
 
+    fn on_syn_retransmit(&mut self, _now: Instant) {
+        // RFC 5681: use one MSS after a lost SYN. No data has established a
+        // congestion threshold, so the first data ACKs must still slow-start.
+        self.syn_lost = true;
+        self.cwnd = self.min_cwnd;
+        self.ssthresh = usize::MAX;
+        self.acked = 0;
+    }
+
     fn on_retransmit(&mut self, _now: Instant) {
         // Called once per loss event: on entering fast recovery and on a
         // retransmission timeout.
@@ -61,7 +76,10 @@ impl Controller for Reno {
     fn set_mss(&mut self, mss: usize) {
         self.min_cwnd = mss;
         // RFC 6928 initial window, before any loss has been seen.
-        if self.ssthresh == usize::MAX {
+        if self.syn_lost {
+            self.cwnd = mss;
+            self.syn_lost = false;
+        } else if self.ssthresh == usize::MAX {
             self.cwnd = (10 * mss).min((2 * mss).max(14600)).max(self.cwnd);
         }
     }
@@ -78,6 +96,26 @@ mod test {
     use crate::time::Instant;
 
     use super::*;
+
+    #[test]
+    fn a_lost_syn_does_not_disable_data_slow_start() {
+        let mut reno = Reno::new();
+        let now = Instant::from_millis(0);
+        reno.on_syn_retransmit(now);
+        reno.set_mss(1240);
+        reno.set_remote_window(2 * 1024 * 1024);
+        assert_eq!(reno.window(), 1240);
+        assert_eq!(reno.slow_start_threshold(), usize::MAX);
+        for _ in 0..8 {
+            let window = reno.window();
+            reno.on_ack(now, window, &RttEstimator::default());
+            assert_eq!(reno.window(), window * 2);
+        }
+        let window = reno.window();
+        reno.on_retransmit(now);
+        assert!(reno.window() < window, "data loss still reduces the window");
+        assert!(reno.slow_start_threshold() < usize::MAX);
+    }
 
     #[test]
     fn test_reno() {

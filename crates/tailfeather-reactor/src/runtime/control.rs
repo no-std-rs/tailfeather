@@ -57,6 +57,7 @@ pub(super) async fn run<P: Network, S: State, const PEERS: usize, const A: usize
     buffers: &mut LinkBuffers,
     staging: &mut tailfeather::netmap::Netmap<PEERS>,
     working: &mut tailfeather::netmap::Netmap<PEERS>,
+    map_updated: &impl Fn(),
 ) -> Result<(), Error> {
     let authority =
         Authority::parse(runtime.config.control_url, false).map_err(|_| "HTTPS authority")?;
@@ -76,7 +77,17 @@ pub(super) async fn run<P: Network, S: State, const PEERS: usize, const A: usize
             reactor.sleep(100).await;
             continue;
         }
-        match session(runtime, reactor, &authority, buffers, staging, working).await {
+        match session(
+            runtime,
+            reactor,
+            &authority,
+            buffers,
+            staging,
+            working,
+            map_updated,
+        )
+        .await
+        {
             Err(error @ ("registration rejected" | "netmap rejected")) => return Err(error),
             Err(_) => {
                 runtime
@@ -271,6 +282,7 @@ async fn session<P: Network, S: State, const PEERS: usize, const A: usize>(
     buffers: &mut LinkBuffers,
     staging: &mut tailfeather::netmap::Netmap<PEERS>,
     working: &mut tailfeather::netmap::Netmap<PEERS>,
+    map_updated: &impl Fn(),
 ) -> Result<(), Error> {
     let config = &runtime.config;
     let mut host = String::<160>::new();
@@ -325,7 +337,16 @@ async fn session<P: Network, S: State, const PEERS: usize, const A: usize>(
         writer,
     };
     match select(
-        control(runtime, reactor, &host, &key, pipe, staging, working),
+        control(
+            runtime,
+            reactor,
+            &host,
+            &key,
+            pipe,
+            staging,
+            working,
+            map_updated,
+        ),
         ahead.pump(&mut reader),
     )
     .await
@@ -335,6 +356,7 @@ async fn session<P: Network, S: State, const PEERS: usize, const A: usize>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn control<P: Network, S: State, T: Read + Write, const PEERS: usize, const A: usize>(
     runtime: &Runtime<'_, P, S, PEERS, A>,
     reactor: &Reactor<&P>,
@@ -343,6 +365,7 @@ async fn control<P: Network, S: State, T: Read + Write, const PEERS: usize, cons
     stream: T,
     staging: &mut tailfeather::netmap::Netmap<PEERS>,
     working: &mut tailfeather::netmap::Netmap<PEERS>,
+    map_updated: &impl Fn(),
 ) -> Result<(), Error> {
     let config = &runtime.config;
     let identity = runtime.node.borrow().identity().clone();
@@ -475,6 +498,7 @@ async fn control<P: Network, S: State, T: Read + Write, const PEERS: usize, cons
         &public,
         &disco,
         &mut body[..],
+        map_updated,
     )
     .await
 }
@@ -597,6 +621,7 @@ async fn wait_map<C: Clock, T: MapTransport<PEERS>, D: Future, const PEERS: usiz
 
 /// Follow an established map stream: apply map events, run STUN sweeps and
 /// publish endpoint/home changes as soon as they are known.
+#[allow(clippy::too_many_arguments)]
 async fn follow<P, S, T, D, const PEERS: usize, const A: usize>(
     runtime: &Runtime<'_, P, S, PEERS, A>,
     reactor: &Reactor<&P>,
@@ -605,6 +630,7 @@ async fn follow<P, S, T, D, const PEERS: usize, const A: usize>(
     public: &tailfeather::keys::NodePublic,
     disco: &tailfeather::keys::DiscoPublic,
     body: &mut [u8],
+    map_updated: &impl Fn(),
 ) -> Result<(), Error>
 where
     P: Network,
@@ -688,6 +714,9 @@ where
                     .await
                     .map_err(|_| "map timeout")??;
                     alive_at = reactor.clock_millis();
+                    if matches!(event, MapEvent::Applied) {
+                        map_updated();
+                    }
                     apply_map(runtime, maps.staging(), event)?;
                     if maps.has_pending_update() {
                         // A queued keepalive can precede an already parsed
@@ -928,6 +957,8 @@ mod tests {
             unfinished: Cell<bool>,
             /// Raise the runtime's early re-sweep request before the next poll.
             restun: Cell<bool>,
+            /// Number of times `map_updated` fired on `MapEvent::Applied`.
+            map_updates: Cell<usize>,
         }
 
         impl Fixture {
@@ -982,6 +1013,7 @@ mod tests {
                         mapping: Cell::new(45_000),
                         unfinished: Cell::new(false),
                         restun: Cell::new(false),
+                        map_updates: Cell::new(0),
                     };
                     let mut maps = ScriptedMaps {
                         staging: Box::new(tailfeather::netmap::Netmap::new()),
@@ -1014,8 +1046,18 @@ mod tests {
                             0
                         }
                     };
+                    let on_map_updated = || {
+                        fixture.map_updates.set(fixture.map_updates.get() + 1);
+                    };
                     let mut session = core::pin::pin!(follow(
-                        &runtime, &reactor, &mut maps, sweep, &public, &disco, &mut body
+                        &runtime,
+                        &reactor,
+                        &mut maps,
+                        sweep,
+                        &public,
+                        &disco,
+                        &mut body,
+                        &on_map_updated,
                     ));
                     let mut context = Context::from_waker(Waker::noop());
                     // Poll past cooperative yields until the session blocks.
@@ -1037,6 +1079,32 @@ mod tests {
                 .unwrap()
                 .join()
                 .unwrap();
+        }
+
+        #[test]
+        fn map_updated_fires_on_applied_maps_and_not_keepalives() {
+            with_session(|poll, fixture| {
+                assert!(poll().is_pending());
+                assert_eq!(
+                    fixture.map_updates.get(),
+                    1,
+                    "initial MapEvent::Applied must invalidate cached egress"
+                );
+                fixture.events.borrow_mut().push_back(MapEvent::KeepAlive);
+                assert!(poll().is_pending());
+                assert_eq!(
+                    fixture.map_updates.get(),
+                    1,
+                    "keepalives must not trigger map_updated"
+                );
+                fixture.events.borrow_mut().push_back(MapEvent::Applied);
+                assert!(poll().is_pending());
+                assert_eq!(
+                    fixture.map_updates.get(),
+                    2,
+                    "every subsequent MapEvent::Applied must trigger map_updated"
+                );
+            });
         }
 
         #[test]

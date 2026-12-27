@@ -468,6 +468,19 @@ pub enum CongestionControl {
     Cubic,
 }
 
+/// Read-only transport diagnostics; taking a snapshot changes no socket state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransportMetrics {
+    pub congestion_window: usize,
+    pub slow_start_threshold: Option<usize>,
+    pub peer_window: usize,
+    pub tx_queued: usize,
+    pub rx_queued: usize,
+    pub srtt_ms: u32,
+    pub rtt_sampled: bool,
+    pub rto_ms: u32,
+}
+
 /// A Transmission Control Protocol socket.
 ///
 /// A TCP socket may passively listen for connections or actively connect to another endpoint.
@@ -899,6 +912,24 @@ impl<'a> Socket<'a> {
     #[inline]
     pub fn remote_endpoint(&self) -> Option<IpEndpoint> {
         Some(self.tuple?.remote)
+    }
+
+    /// Snapshot existing estimator, flow-control and queue state without IO.
+    pub fn transport_metrics(&self) -> TransportMetrics {
+        TransportMetrics {
+            congestion_window: self.congestion_controller.inner().window(),
+            slow_start_threshold: match &self.congestion_controller {
+                #[cfg(feature = "socket-tcp-reno")]
+                congestion::AnyController::Reno(reno) => Some(reno.slow_start_threshold()),
+                _ => None,
+            },
+            peer_window: self.remote_win_len,
+            tx_queued: self.send_queue(),
+            rx_queued: self.recv_queue(),
+            srtt_ms: self.rtte.srtt,
+            rtt_sampled: self.rtte.have_measurement,
+            rto_ms: self.rtte.rto,
+        }
     }
 
     /// Return the connection state, in terms of the TCP state machine.
@@ -2471,10 +2502,17 @@ impl<'a> Socket<'a> {
             // Inform RTTE, so that it can avoid bogus measurements.
             self.rtte.on_retransmit();
 
-            // Inform the congestion controller that we're retransmitting.
-            self.congestion_controller
-                .inner_mut()
-                .on_retransmit(cx.now());
+            // Handshake loss must not install a tiny data-loss threshold:
+            // start with one MSS after a lost SYN, then retain slow start.
+            if matches!(self.state, State::SynSent | State::SynReceived) {
+                self.congestion_controller
+                    .inner_mut()
+                    .on_syn_retransmit(cx.now());
+            } else {
+                self.congestion_controller
+                    .inner_mut()
+                    .on_retransmit(cx.now());
+            }
         }
 
         #[cfg(feature = "socket-tcp-pause-synack")]
@@ -9111,5 +9149,98 @@ mod test {
         s.send_slice(b"def").unwrap();
         recv_nothing!(s);
         assert_eq!(s.state, State::Closed);
+    }
+
+    #[test]
+    fn test_syn_retransmit_preserves_slow_start_and_metrics_are_read_only() {
+        let mut s = socket_syn_sent();
+        // Initial SYN at t=0.
+        recv!(
+            s,
+            time 0,
+            [TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: LOCAL_SEQ,
+                ack_number: None,
+                max_seg_size: Some(BASE_MSS),
+                window_scale: Some(0),
+                sack_permitted: true,
+                ..RECV_TEMPL
+            }]
+        );
+        // SYN times out and is retransmitted at t=1000.
+        recv!(
+            s,
+            time 1000,
+            [TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: LOCAL_SEQ,
+                ack_number: None,
+                max_seg_size: Some(BASE_MSS),
+                window_scale: Some(0),
+                sack_permitted: true,
+                ..RECV_TEMPL
+            }]
+        );
+        // Complete the handshake.
+        send!(
+            s,
+            time 1020,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: Some(LOCAL_SEQ + 1),
+                max_seg_size: Some(1240),
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            time 1020,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                ..RECV_TEMPL
+            }]
+        );
+        let after_syn_loss = s.transport_metrics();
+        assert_eq!(after_syn_loss, s.transport_metrics());
+        #[cfg(feature = "socket-tcp-reno")]
+        {
+            assert_eq!(after_syn_loss.congestion_window, 1240);
+            assert_eq!(after_syn_loss.slow_start_threshold, Some(usize::MAX));
+        }
+
+        // Now lose a data segment to RTO: data loss must lower ssthresh.
+        s.send_slice(b"abcdef").unwrap();
+        assert_eq!(s.transport_metrics().tx_queued, 6);
+        recv!(
+            s,
+            time 1030,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..RECV_TEMPL
+            }]
+        );
+        recv!(
+            s,
+            time 3100,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..RECV_TEMPL
+            }]
+        );
+        let after_data_loss = s.transport_metrics();
+        #[cfg(feature = "socket-tcp-reno")]
+        assert!(
+            after_data_loss
+                .slow_start_threshold
+                .is_some_and(|threshold| threshold < usize::MAX),
+            "data RTO must install a finite slow-start threshold: {after_data_loss:?}"
+        );
     }
 }

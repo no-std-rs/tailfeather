@@ -71,6 +71,13 @@ where
 /// node's IPv6 address and receives authenticated inner IPv6 packets too.
 #[allow(async_fn_in_trait)]
 pub trait Device {
+    /// Last selected WireGuard data-egress action, before UDP submission or
+    /// DERP queueing. This is routing observation, never a delivery receipt.
+    /// Discovery, handshake probes and empty keepalives are excluded.
+    fn selected_data_egress(&self, _peer: Ipv4Addr, _direct: bool, _now_ms: u64) {}
+    /// Invalidate observations on every completed map update, including key
+    /// replacement at the same local and peer IPv4 addresses.
+    fn clear_data_egress(&self) {}
     fn set_address(&self, address: Option<Ipv4Addr>, now_ms: u64, seed: u64) -> Result<(), Error>;
     /// Whether this device takes IPv6 packets.
     fn accepts_ipv6(&self) -> bool {
@@ -534,6 +541,7 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
                 &mut buffers.control,
                 &mut buffers.staging,
                 &mut buffers.map_working,
+                &|| device.clear_data_egress(),
             ),
             self.packets(device, &reactor),
             derp::worker(self, &reactor, &self.slots[0], first),
@@ -611,6 +619,28 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
                 .set(self.candidate_generation.get().wrapping_add(1));
         }
     }
+    fn observe_egress<D: Device>(
+        &self,
+        device: &D,
+        key: &tailfeather::keys::NodePublic,
+        packet: &[u8],
+        direct: bool,
+    ) {
+        if packet.len() <= 32 || packet.get(..4) != Some(&[4, 0, 0, 0]) {
+            return;
+        }
+        if let Some(address) = self
+            .node
+            .borrow()
+            .netmap()
+            .peers
+            .iter()
+            .find(|peer| &peer.node_key == key)
+            .and_then(|peer| peer.tailscale_ipv4())
+        {
+            device.selected_data_egress(address, direct, self.network.now_millis());
+        }
+    }
     async fn packets<D: Device>(&self, device: &D, reactor: &Reactor<&P>) -> Result<(), Error> {
         let mut datagram = [0; tailfeather::tunnel::MAX_DATAGRAM_LEN];
         let mut transmit: Vec<
@@ -658,8 +688,9 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
                     NodeAction::DirectTransmit {
                         endpoint: core::net::SocketAddr::V4(to),
                         packet,
-                        ..
+                        peer,
                     } => {
+                        self.observe_egress(device, &peer, packet.as_slice(), true);
                         // At most A actions are consumed before flushing this burst.
                         let _ = transmit.push((packet, to));
                     }
@@ -708,6 +739,9 @@ impl<'a, P: Network, S: State, const PEERS: usize, const A: usize> Runtime<'a, P
                         }
                     }
                     NodeAction::Derp(command) => {
+                        if let DerpCommand::Send { peer, packet, .. } = &command {
+                            self.observe_egress(device, peer, packet.as_slice(), false);
+                        }
                         if let Some(command) = derp::dispatch(self, command) {
                             let _ = self.actions.borrow_mut().push(NodeAction::Derp(command));
                         }
@@ -1770,5 +1804,115 @@ mod tests {
         }
         assert!(runtime.actions.borrow().is_empty());
         assert!(!runtime.overflow.get());
+    }
+
+    #[test]
+    fn selected_data_egress_observes_only_non_empty_data_packets_on_direct_and_relay() {
+        use core::future::Future;
+        use tailfeather::{
+            keys::NodePrivate,
+            netmap::{Cidr, Cidr4, Netmap, Peer},
+            node::SecretBuffer,
+        };
+        struct EgressDevice {
+            seen: RefCell<std::vec::Vec<(Ipv4Addr, bool, u64)>>,
+        }
+        impl Device for EgressDevice {
+            fn selected_data_egress(&self, peer: Ipv4Addr, direct: bool, now_ms: u64) {
+                self.seen.borrow_mut().push((peer, direct, now_ms));
+            }
+            fn set_address(&self, _: Option<Ipv4Addr>, _: u64, _: u64) -> Result<(), Error> {
+                Ok(())
+            }
+            async fn run<C: Clock, I: PacketIo<Error = Error>>(
+                &self,
+                _: &Reactor<C>,
+                _: &I,
+            ) -> Result<(), Error> {
+                core::future::pending().await
+            }
+        }
+        let network = Offline(Cell::new(100), RefCell::new(std::vec::Vec::new()));
+        let state = MemoryState::default();
+        let mut node = restore::<_, _, 1>(&config(), &network, &state).unwrap();
+        let generation = match node.poll(0).unwrap().unwrap() {
+            NodeAction::PersistState(state) => state.generation(),
+            _ => unreachable!(),
+        };
+        node.persistence_result(generation, true).unwrap();
+        let peer = NodePrivate::from_bytes([7; 32]).public();
+        let unknown = NodePrivate::from_bytes([8; 32]).public();
+        let mut map = Netmap::<1>::new();
+        map.addresses
+            .push(Cidr::parse("100.64.0.1/32").unwrap())
+            .unwrap();
+        let mut entry = Peer::new(1, peer);
+        let peer_address = Cidr4::from_cidr(Cidr::parse("100.64.0.2/32").unwrap()).unwrap();
+        entry.addresses.push(peer_address).unwrap();
+        entry.allowed_ips.push(peer_address).unwrap();
+        map.peers.upsert(entry).unwrap();
+        node.handle_control_event(ControlEvent::MapFinished {
+            lease: &mut map,
+            result: Ok(()),
+        })
+        .unwrap();
+        let runtime = Runtime::<_, _, 1, 16>::new(config(), &mut node, &network, &state).unwrap();
+        let device = EgressDevice {
+            seen: RefCell::new(std::vec::Vec::new()),
+        };
+        let reactor = Reactor::with_clock(&network);
+        let mut packets = heap_pin(runtime.packets(&device, &reactor));
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+
+        let mut data = [0u8; 48];
+        data[0] = 4;
+        let mut keepalive = [0u8; 32];
+        keepalive[0] = 4;
+        let mut handshake = [0u8; 148];
+        handshake[0] = 1;
+        let endpoint =
+            core::net::SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 18, 0, 2), 51820));
+
+        // Ignored: empty keepalive (32 bytes), handshake (type 1), unknown peer.
+        for (target, bytes) in [
+            (peer, keepalive.as_slice()),
+            (peer, handshake.as_slice()),
+            (unknown, data.as_slice()),
+        ] {
+            runtime.enqueue(Some(NodeAction::DirectTransmit {
+                peer: target,
+                endpoint,
+                packet: SecretBuffer::try_from_slice(bytes).unwrap(),
+            }));
+        }
+        // Observed: direct WireGuard data (> 32 bytes, type 4).
+        runtime.enqueue(Some(NodeAction::DirectTransmit {
+            peer,
+            endpoint,
+            packet: SecretBuffer::try_from_slice(&data).unwrap(),
+        }));
+        assert!(packets.as_mut().poll(&mut cx).is_pending());
+
+        // Advance clock and send both a keepalive and a data packet over DERP.
+        network.0.set(250);
+        runtime.enqueue(Some(NodeAction::Derp(DerpCommand::Send {
+            region: 1,
+            peer,
+            packet: SecretBuffer::try_from_slice(&keepalive).unwrap(),
+        })));
+        runtime.enqueue(Some(NodeAction::Derp(DerpCommand::Send {
+            region: 1,
+            peer,
+            packet: SecretBuffer::try_from_slice(&data).unwrap(),
+        })));
+        assert!(packets.as_mut().poll(&mut cx).is_pending());
+
+        assert_eq!(
+            device.seen.borrow().as_slice(),
+            &[
+                (Ipv4Addr::new(100, 64, 0, 2), true, 100),
+                (Ipv4Addr::new(100, 64, 0, 2), false, 250),
+            ]
+        );
     }
 }

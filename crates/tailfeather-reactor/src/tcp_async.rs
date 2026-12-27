@@ -380,6 +380,11 @@ impl<const N: usize, const Q: usize, B: PacketQueue<Q>> Stream<'_, '_, N, Q, B> 
         self.tcp.stack.borrow().remote_endpoint(self.handle)
     }
 
+    /// Read-only snapshot of the underlying TCP socket, if its handle is live.
+    pub fn transport_metrics(&self) -> Option<smoltcp::socket::tcp::TransportMetrics> {
+        self.tcp.stack.borrow().transport_metrics(self.handle)
+    }
+
     /// Close only the write direction, preserving responses from the peer.
     pub fn shutdown(&self) -> Result<(), Error> {
         self.tcp

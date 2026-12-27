@@ -914,6 +914,18 @@ impl<'a, const N: usize, const Q: usize, B: PacketQueue<Q>> NetStack<'a, N, Q, B
         Some(SocketAddr::new(core_address(endpoint.addr), endpoint.port))
     }
 
+    /// Read-only snapshot of the underlying TCP socket, if its handle is live.
+    pub fn transport_metrics(&self, handle: TcpHandle) -> Option<tcp::TransportMetrics> {
+        if !self.valid(handle) {
+            return None;
+        }
+        Some(
+            self.sockets
+                .get::<tcp::Socket>(handle.socket)
+                .transport_metrics(),
+        )
+    }
+
     fn valid(&self, handle: TcpHandle) -> bool {
         handle.stack == self.id
             && self
@@ -1202,6 +1214,39 @@ mod tests {
         assert_eq!(net.tcp(listener).unwrap().state(), tcp::State::Listen);
         assert_eq!(net.tcp(listener).unwrap().listen_endpoint().port, 2222);
         assert_eq!(net.tcp(outgoing).unwrap().state(), tcp::State::Closed);
+    }
+
+    #[test]
+    fn owned_buffer_size_configures_socket_capacities_and_exposes_metrics() {
+        let mut custom = OwnedStack::with_buffer_size(1, 128 * 1024);
+        let mut peer = OwnedStack::new(2);
+        custom.set_address("100.64.0.1".parse().unwrap(), 0, 1);
+        peer.set_address("100.64.0.2".parse().unwrap(), 0, 2);
+        let accepted = peer.listen(2222).unwrap();
+        let client = custom
+            .connect("100.64.0.2".parse::<Ipv4Addr>().unwrap(), 2222, 49152)
+            .unwrap();
+        assert_eq!(custom.tcp(client).unwrap().send_capacity(), 128 * 1024);
+        assert_eq!(custom.tcp(client).unwrap().recv_capacity(), 128 * 1024);
+        assert_eq!(peer.tcp(accepted).unwrap().send_capacity(), OWNED_BUFFER);
+        assert_eq!(peer.tcp(accepted).unwrap().recv_capacity(), OWNED_BUFFER);
+        exchange(&mut custom, &mut peer, 0..10);
+
+        custom.tcp(client).unwrap().send_slice(b"hello").unwrap();
+        let metrics = custom.transport_metrics(client).unwrap();
+        assert_eq!(metrics.tx_queued, 5);
+        assert_eq!(metrics.rx_queued, 0);
+        assert!(metrics.congestion_window > 0);
+        assert_eq!(peer.transport_metrics(client), None, "foreign stack handle");
+
+        custom.remove(client);
+        assert_eq!(custom.transport_metrics(client), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "TCP buffers must be nonzero")]
+    fn owned_buffer_size_rejects_zero() {
+        let _ = OwnedStack::with_buffer_size(1, 0);
     }
 }
 
