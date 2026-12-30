@@ -97,6 +97,12 @@ pub trait Device {
 }
 
 impl<const N: usize, const Q: usize, B: PacketQueue<Q>> Device for Tcp<'_, N, Q, B> {
+    fn selected_data_egress(&self, peer: Ipv4Addr, direct: bool, _now_ms: u64) {
+        self.set_peer_relayed(peer, !direct);
+    }
+    fn clear_data_egress(&self) {
+        self.clear_relayed_peers();
+    }
     fn set_address(&self, address: Option<Ipv4Addr>, now_ms: u64, seed: u64) -> Result<(), Error> {
         if let Some(address) = address {
             Tcp::set_address(self, address, now_ms, seed);
@@ -1926,5 +1932,25 @@ mod tests {
                 (Ipv4Addr::new(100, 64, 0, 2), false, 250),
             ]
         );
+    }
+
+    #[test]
+    fn tcp_device_updates_and_clears_relayed_peer_state() {
+        let tcp = Tcp::new(crate::tcp::NetStack::<
+            4,
+            8,
+            std::collections::VecDeque<Packet>,
+        >::with_buffer_size(1, 64 * 1024));
+        let peer = Ipv4Addr::new(100, 64, 0, 2);
+
+        assert!(!tcp.is_peer_relayed(peer));
+        Device::selected_data_egress(&tcp, peer, false, 100);
+        assert!(tcp.is_peer_relayed(peer));
+        Device::selected_data_egress(&tcp, peer, true, 200);
+        assert!(!tcp.is_peer_relayed(peer));
+        Device::selected_data_egress(&tcp, peer, false, 300);
+        assert!(tcp.is_peer_relayed(peer));
+        Device::clear_data_egress(&tcp);
+        assert!(!tcp.is_peer_relayed(peer));
     }
 }

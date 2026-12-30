@@ -7,6 +7,8 @@ use tailfeather::derp::{
 };
 use tailfeather::{DerpEvent, Endpoint};
 const FRAME: usize = 4096;
+#[cfg(feature = "alloc")]
+const OUTPUT_BATCH: usize = 16 * 1024;
 
 pub(super) struct Slot<const A: usize> {
     region: Cell<Option<u16>>,
@@ -453,6 +455,9 @@ async fn transfer<
         }
     };
     let output = async {
+        #[cfg(feature = "alloc")]
+        let mut bytes = alloc::vec![0; OUTPUT_BATCH];
+        #[cfg(not(feature = "alloc"))]
         let mut bytes = [0; FRAME];
         loop {
             let pong = pongs.borrow_mut().pop_front();
@@ -464,8 +469,25 @@ async fn transfer<
             let next = slot.queue.borrow_mut().pop_front();
             if let Some(command) = next {
                 notify_space();
-                let len = encode(command, &mut bytes)?;
-                send(writer, reactor, &bytes[..len]).await?;
+                let mut filled = encode(command, &mut bytes)?;
+                while pongs.borrow().is_empty() {
+                    let fits = matches!(
+                        slot.queue.borrow().front(),
+                        Some(DerpCommand::Send { packet, .. })
+                            if filled
+                                .saturating_add(frame::HEADER_LEN + 32 + packet.as_slice().len())
+                                <= bytes.len()
+                    );
+                    if !fits {
+                        break;
+                    }
+                    let Some(command) = slot.queue.borrow_mut().pop_front() else {
+                        break;
+                    };
+                    notify_space();
+                    filled += encode(command, &mut bytes[filled..])?;
+                }
+                send(writer, reactor, &bytes[..filled]).await?;
                 continue;
             }
             slot.ready.wait().await;
@@ -633,5 +655,218 @@ mod tests {
             frames.consume(frame);
             assert_eq!(frames.read(&mut input, &reactor).await, Err("relay EOF"));
         }
+    }
+
+    #[tokio::test]
+    async fn transfer_coalesces_queued_sends_while_preserving_order_and_pong_priority() {
+        let reactor = Reactor::with_clock(TokioClock::default());
+        let slot = Slot::<32>::new();
+        let activity = Cell::new(0);
+        let mut frames = Frames::new(&activity);
+
+        let nonce = b"87654321";
+        let mut ping_buf = [0u8; 32];
+        let ping_len = frame::write(FrameType::Ping, nonce, &mut ping_buf).unwrap();
+        let mut restart_buf = [0u8; 16];
+        let restart_len = frame::write(FrameType::Restarting, &[], &mut restart_buf).unwrap();
+
+        let allow_ping = Signal::<NoopRawMutex, ()>::new();
+        let pong_queued = Signal::<NoopRawMutex, ()>::new();
+        let allow_restart = Signal::<NoopRawMutex, ()>::new();
+
+        struct GatedInput<'a> {
+            ping: &'a [u8],
+            restart: &'a [u8],
+            phase: u8,
+            allow_ping: &'a Signal<NoopRawMutex, ()>,
+            pong_queued: &'a Signal<NoopRawMutex, ()>,
+            allow_restart: &'a Signal<NoopRawMutex, ()>,
+        }
+        impl ErrorType for GatedInput<'_> {
+            type Error = ErrorKind;
+        }
+        impl Read for GatedInput<'_> {
+            async fn read(&mut self, output: &mut [u8]) -> Result<usize, ErrorKind> {
+                match self.phase {
+                    0 => {
+                        self.allow_ping.wait().await;
+                        let len = output.len().min(self.ping.len());
+                        output[..len].copy_from_slice(&self.ping[..len]);
+                        self.ping = &self.ping[len..];
+                        if self.ping.is_empty() {
+                            self.phase = 1;
+                        }
+                        Ok(len)
+                    }
+                    1 => {
+                        // Entering the next read guarantees `transfer`'s input task has
+                        // processed the Ping and pushed its Pong into `pongs`.
+                        self.pong_queued.signal(());
+                        self.allow_restart.wait().await;
+                        let len = output.len().min(self.restart.len());
+                        output[..len].copy_from_slice(&self.restart[..len]);
+                        self.restart = &self.restart[len..];
+                        if self.restart.is_empty() {
+                            self.phase = 2;
+                        }
+                        Ok(len)
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+
+        struct BatchOutput<'a> {
+            current: std::vec::Vec<u8>,
+            batches: &'a RefCell<std::vec::Vec<std::vec::Vec<u8>>>,
+            write_calls: &'a Cell<usize>,
+            allow_ping: &'a Signal<NoopRawMutex, ()>,
+            pong_queued: &'a Signal<NoopRawMutex, ()>,
+            allow_restart: &'a Signal<NoopRawMutex, ()>,
+        }
+        impl ErrorType for BatchOutput<'_> {
+            type Error = ErrorKind;
+        }
+        impl Write for BatchOutput<'_> {
+            async fn write(&mut self, input: &[u8]) -> Result<usize, ErrorKind> {
+                self.write_calls.set(self.write_calls.get() + 1);
+                self.current.extend_from_slice(input);
+                if self.batches.borrow().is_empty() {
+                    self.allow_ping.signal(());
+                }
+                Ok(input.len())
+            }
+            async fn flush(&mut self) -> Result<(), ErrorKind> {
+                let batch = core::mem::take(&mut self.current);
+                let count = {
+                    let mut batches = self.batches.borrow_mut();
+                    batches.push(batch);
+                    batches.len()
+                };
+                if count == 1 {
+                    // Wait until the Ping has been translated into a queued Pong
+                    // before returning to the output loop so Pong must preempt the
+                    // remaining queued Send commands.
+                    self.pong_queued.wait().await;
+                } else if count == 3 {
+                    self.allow_restart.signal(());
+                }
+                Ok(())
+            }
+        }
+
+        let peer = tailfeather::keys::NodePublic::from_bytes([9; 32]);
+        for seq in 0u8..16 {
+            let mut packet = [0u8; 1312];
+            packet[0] = seq;
+            packet[1311] = seq ^ 0xff;
+            slot.queue
+                .borrow_mut()
+                .push_back(DerpCommand::Send {
+                    region: 1,
+                    peer,
+                    packet: tailfeather::SecretBuffer::try_from_slice(&packet).unwrap(),
+                })
+                .unwrap();
+        }
+        slot.ready.signal(());
+
+        let batches = RefCell::new(std::vec::Vec::new());
+        let write_calls = Cell::new(0);
+        let notify_space_calls = Cell::new(0);
+
+        let mut input = GatedInput {
+            ping: &ping_buf[..ping_len],
+            restart: &restart_buf[..restart_len],
+            phase: 0,
+            allow_ping: &allow_ping,
+            pong_queued: &pong_queued,
+            allow_restart: &allow_restart,
+        };
+        let mut output = BatchOutput {
+            current: std::vec::Vec::new(),
+            batches: &batches,
+            write_calls: &write_calls,
+            allow_ping: &allow_ping,
+            pong_queued: &pong_queued,
+            allow_restart: &allow_restart,
+        };
+        let encode = |command: DerpCommand, out: &mut [u8]| {
+            let DerpCommand::Send { peer, packet, .. } = command else {
+                return Err("test command");
+            };
+            let mut payload = [0u8; 32 + 1312];
+            payload[..32].copy_from_slice(peer.as_bytes());
+            payload[32..32 + packet.as_slice().len()].copy_from_slice(packet.as_slice());
+            frame::write(
+                FrameType::SendPacket,
+                &payload[..32 + packet.as_slice().len()],
+                out,
+            )
+            .map_err(|_| "test frame")
+        };
+        let receive = |frame: Frame, _: &[u8]| Ok(frame.kind != FrameType::Restarting);
+
+        tokio::time::timeout(
+            core::time::Duration::from_secs(2),
+            transfer(
+                &reactor,
+                &slot,
+                (&mut frames, &mut input, &mut output),
+                || core::future::ready(()),
+                || notify_space_calls.set(notify_space_calls.get() + 1),
+                encode,
+                receive,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let batches = batches.borrow();
+        assert_eq!(
+            batches.len(),
+            3,
+            "expected 12-frame batch, pong, 4-frame batch"
+        );
+        assert_eq!(write_calls.get(), 3, "each batch should issue one write");
+        assert_eq!(notify_space_calls.get(), 16);
+        assert!(batches[0].len() <= OUTPUT_BATCH);
+
+        let decode_sends = |buf: &[u8]| -> std::vec::Vec<u8> {
+            let mut offset = 0;
+            let mut seqs = std::vec::Vec::new();
+            while offset < buf.len() {
+                let header = Frame::parse(&buf[offset..]).unwrap();
+                assert_eq!(header.kind, FrameType::SendPacket);
+                let payload =
+                    &buf[offset + frame::HEADER_LEN..offset + frame::HEADER_LEN + header.length];
+                assert_eq!(&payload[..32], peer.as_bytes());
+                let packet = &payload[32..];
+                assert_eq!(packet.len(), 1312);
+                assert_eq!(packet[1311], packet[0] ^ 0xff);
+                seqs.push(packet[0]);
+                offset += frame::HEADER_LEN + header.length;
+            }
+            assert_eq!(offset, buf.len());
+            seqs
+        };
+
+        assert_eq!(
+            decode_sends(&batches[0]),
+            (0u8..12).collect::<std::vec::Vec<_>>()
+        );
+
+        let pong = Frame::parse(&batches[1]).unwrap();
+        assert_eq!(pong.kind, FrameType::Pong);
+        assert_eq!(
+            &batches[1][frame::HEADER_LEN..frame::HEADER_LEN + pong.length],
+            nonce
+        );
+
+        assert_eq!(
+            decode_sends(&batches[2]),
+            (12u8..16).collect::<std::vec::Vec<_>>()
+        );
     }
 }

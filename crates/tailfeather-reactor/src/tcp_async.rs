@@ -25,6 +25,26 @@ use crate::{
 /// yielding: one burst becomes one batched send, so a larger burst means
 /// fewer system calls, while the bound keeps other actors responsive.
 const BURST: usize = 32;
+/// Minimum queued transmit bytes kept available before pacing slows writes.
+const MIN_PACED_TX_QUEUE_BYTES: usize = 32 * 1024;
+/// Maximum queued transmit bytes for peers currently routed over a DERP relay.
+/// Relay servers bound per-client send queues (~32 packets / ~40 KiB), so
+/// capping the TCP TX queue avoids silent relay tail-drops and RTO stalls.
+const DERP_PACED_TX_QUEUE_BYTES: usize = 32 * 1024;
+
+fn paced_tx_limit(socket: &smoltcp::socket::tcp::Socket<'_>, relayed: bool) -> usize {
+    let capacity = socket.send_capacity();
+    if relayed {
+        return DERP_PACED_TX_QUEUE_BYTES.min(capacity);
+    }
+    let metrics = socket.transport_metrics();
+    let effective_window = metrics.congestion_window.min(metrics.peer_window);
+    let headroom = (effective_window / 2).clamp(16 * 1024, 256 * 1024);
+    effective_window
+        .saturating_add(headroom)
+        .max(MIN_PACED_TX_QUEUE_BYTES)
+        .min(capacity)
+}
 
 pub trait PacketIo {
     type Error;
@@ -76,6 +96,7 @@ pub struct Tcp<'a, const N: usize, const Q: usize, B: PacketQueue<Q>> {
     changed: Signal<NoopRawMutex, ()>,
     now: Cell<u64>,
     closing: RefCell<Vec<(TcpHandle, u64), N>>,
+    relayed_peers: RefCell<Vec<core::net::Ipv4Addr, N>>,
     running: Cell<bool>,
     stopped: Cell<bool>,
     listeners: Cell<usize>,
@@ -90,6 +111,7 @@ impl<'a, const N: usize, const Q: usize, B: PacketQueue<Q>> Tcp<'a, N, Q, B> {
             changed: Signal::new(),
             now: Cell::new(0),
             closing: RefCell::new(Vec::new()),
+            relayed_peers: RefCell::new(Vec::new()),
             running: Cell::new(false),
             stopped: Cell::new(false),
             listeners: Cell::new(0),
@@ -120,9 +142,35 @@ impl<'a, const N: usize, const Q: usize, B: PacketQueue<Q>> Tcp<'a, N, Q, B> {
         self.stack.borrow().remote_addresses()
     }
 
+    /// Record whether egress to `peer` is currently relayed through DERP.
+    /// Relayed peers keep a tighter TCP TX queue cap to avoid relay queue drops.
+    pub fn set_peer_relayed(&self, peer: core::net::Ipv4Addr, relayed: bool) {
+        let mut peers = self.relayed_peers.borrow_mut();
+        if relayed {
+            if !peers.contains(&peer) {
+                if peers.is_full() {
+                    peers.remove(0);
+                }
+                let _ = peers.push(peer);
+            }
+        } else if let Some(index) = peers.iter().position(|candidate| *candidate == peer) {
+            peers.remove(index);
+        }
+    }
+
+    /// Clear all cached per-peer relay routing observations.
+    pub fn clear_relayed_peers(&self) {
+        self.relayed_peers.borrow_mut().clear();
+    }
+
+    pub(crate) fn is_peer_relayed(&self, peer: core::net::Ipv4Addr) -> bool {
+        self.relayed_peers.borrow().contains(&peer)
+    }
+
     /// Revoke the local address and reset all sockets and queued packets.
     pub fn clear_address(&self) {
         self.stack.borrow_mut().clear_address();
+        self.clear_relayed_peers();
         self.changed.signal(());
         self.capacity_waiters.borrow_mut().wake();
     }
@@ -450,8 +498,20 @@ impl<const N: usize, const Q: usize, B: PacketQueue<Q>> embedded_io_async::Write
             if !socket.may_send() {
                 return Poll::Ready(Err(Error::Reset));
             }
-            if socket.can_send() {
-                let result = socket.send_slice(input).map_err(|_| Error::Reset);
+            let relayed = socket
+                .remote_endpoint()
+                .is_some_and(|endpoint| match endpoint.addr {
+                    smoltcp::wire::IpAddress::Ipv4(peer) => self.tcp.is_peer_relayed(peer),
+                    #[cfg(feature = "ipv6")]
+                    smoltcp::wire::IpAddress::Ipv6(_) => false,
+                });
+            let limit = paced_tx_limit(socket, relayed);
+            let available = limit.saturating_sub(socket.send_queue());
+            if available > 0 && socket.can_send() {
+                let to_send = input.len().min(available);
+                let result = socket
+                    .send_slice(&input[..to_send])
+                    .map_err(|_| Error::Reset);
                 self.tcp.changed.signal(());
                 return Poll::Ready(result);
             }
@@ -522,5 +582,277 @@ impl<const N: usize, const Q: usize, B: PacketQueue<Q>> Drop for Stream<'_, '_, 
             }
         }
         self.tcp.changed.signal(());
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+    use crate::{
+        exec::TokioClock,
+        tcp::{Packet, Storage},
+    };
+    use core::net::Ipv4Addr;
+    use embassy_sync::channel::Channel;
+    use embedded_io_async::{Read, Write};
+    use std::collections::VecDeque;
+
+    #[test]
+    fn relayed_peer_tracking_evicts_and_clears() {
+        let tcp = Tcp::new(NetStack::<2, 8, VecDeque<Packet>>::with_buffer_size(
+            1,
+            256 * 1024,
+        ));
+        let a = Ipv4Addr::new(100, 64, 0, 2);
+        let b = Ipv4Addr::new(100, 64, 0, 3);
+        let c = Ipv4Addr::new(100, 64, 0, 4);
+
+        tcp.set_address(Ipv4Addr::new(100, 64, 0, 1), 0, 1);
+        assert!(!tcp.is_peer_relayed(a));
+
+        tcp.set_peer_relayed(a, true);
+        tcp.set_peer_relayed(b, true);
+        assert!(tcp.is_peer_relayed(a));
+        assert!(tcp.is_peer_relayed(b));
+
+        // Exceeding N evicts the oldest relayed peer instead of dropping the newest.
+        tcp.set_peer_relayed(c, true);
+        assert!(!tcp.is_peer_relayed(a));
+        assert!(tcp.is_peer_relayed(b));
+        assert!(tcp.is_peer_relayed(c));
+
+        tcp.set_peer_relayed(b, false);
+        assert!(!tcp.is_peer_relayed(b));
+        assert!(tcp.is_peer_relayed(c));
+
+        tcp.clear_relayed_peers();
+        assert!(!tcp.is_peer_relayed(c));
+
+        tcp.set_peer_relayed(a, true);
+        assert!(tcp.is_peer_relayed(a));
+        tcp.clear_address();
+        assert!(!tcp.is_peer_relayed(a));
+    }
+
+    #[test]
+    fn paced_tx_limit_caps_relayed_peers_and_scales_for_direct_peers() {
+        let local_ip = Ipv4Addr::new(100, 64, 0, 1);
+        let remote_ip = Ipv4Addr::new(100, 64, 0, 2);
+        let mut local = NetStack::<4, 64, VecDeque<Packet>>::with_buffer_size(1, 512 * 1024);
+        let mut remote = NetStack::<4, 64, VecDeque<Packet>>::with_buffer_size(2, 512 * 1024);
+        local.set_address(local_ip, 0, 1);
+        remote.set_address(remote_ip, 0, 2);
+
+        let mut listener = remote.listen_backlog(2222).unwrap();
+        let client = local.connect(remote_ip, 2222, 49152).unwrap();
+
+        let mut now = 0u64;
+        let mut accepted = None;
+        for _ in 0..8 {
+            for packet in local.poll(now) {
+                remote.deliver(&packet);
+            }
+            for packet in remote.poll(now) {
+                local.deliver(&packet);
+            }
+            if accepted.is_none() {
+                accepted = remote.accept_one(&mut listener);
+            }
+            now += 10;
+        }
+        let server = accepted.expect("handshake should complete");
+
+        // Pump enough acknowledged data in slow start for cwnd to exceed 32 KiB.
+        let payload = std::vec![0x5a; 32 * 1024];
+        let mut sink = std::vec![0u8; 32 * 1024];
+        for _ in 0..8 {
+            let _ = local.tcp(client).unwrap().send_slice(&payload);
+            for _ in 0..64 {
+                for packet in local.poll(now) {
+                    remote.deliver(&packet);
+                }
+                while let Some(sock) = remote.tcp(server) {
+                    if !sock.can_recv() {
+                        break;
+                    }
+                    let _ = sock.recv_slice(&mut sink);
+                }
+                for packet in remote.poll(now) {
+                    local.deliver(&packet);
+                }
+                now += 5;
+            }
+        }
+
+        let socket = local.tcp(client).unwrap();
+        let metrics = socket.transport_metrics();
+        assert!(
+            metrics.congestion_window > DERP_PACED_TX_QUEUE_BYTES,
+            "expected cwnd > 32 KiB, got {}",
+            metrics.congestion_window
+        );
+        assert_eq!(paced_tx_limit(socket, true), DERP_PACED_TX_QUEUE_BYTES);
+        let direct_limit = paced_tx_limit(socket, false);
+        assert!(
+            direct_limit > DERP_PACED_TX_QUEUE_BYTES,
+            "direct limit should scale above 32 KiB, got {direct_limit}"
+        );
+        assert!(direct_limit <= socket.send_capacity());
+
+        // Small embedded buffers clamp cleanly to send_capacity.
+        let mut small_storage = Storage::<2, 1024>::new();
+        let mut small = NetStack::<2, 8>::with_storage(3, &mut small_storage);
+        small.set_address(local_ip, 0, 3);
+        let small_handle = small.connect(remote_ip, 2222, 49153).unwrap();
+        let small_socket = small.tcp(small_handle).unwrap();
+        assert_eq!(paced_tx_limit(small_socket, true), 1024);
+        assert_eq!(paced_tx_limit(small_socket, false), 1024);
+    }
+
+    #[tokio::test]
+    async fn stream_write_caps_relayed_tx_queue_and_scales_direct_tx_queue() {
+        struct GateLink<'a> {
+            incoming: &'a Channel<NoopRawMutex, Packet, 64>,
+            outgoing: &'a Channel<NoopRawMutex, Packet, 64>,
+            paused: Option<(&'a Cell<bool>, &'a Signal<NoopRawMutex, ()>)>,
+        }
+        impl PacketIo for GateLink<'_> {
+            type Error = core::convert::Infallible;
+            async fn receive(&self, packet: &mut [u8]) -> Result<usize, Self::Error> {
+                if let Some((paused, resumed)) = self.paused {
+                    while paused.get() {
+                        resumed.wait().await;
+                    }
+                }
+                let bytes = self.incoming.receive().await;
+                packet[..bytes.len()].copy_from_slice(&bytes);
+                Ok(bytes.len())
+            }
+            async fn send(&self, packet: &[u8]) -> Result<(), Self::Error> {
+                self.outgoing
+                    .send(Packet::from_slice(packet).unwrap())
+                    .await;
+                Ok(())
+            }
+        }
+
+        let clock = Reactor::with_clock(TokioClock::default());
+        let local = Tcp::new(NetStack::<4, 64, VecDeque<Packet>>::with_buffer_size(
+            1,
+            512 * 1024,
+        ));
+        let remote = Tcp::new(NetStack::<4, 64, VecDeque<Packet>>::with_buffer_size(
+            2,
+            512 * 1024,
+        ));
+        let local_ip = Ipv4Addr::new(100, 64, 0, 1);
+        let remote_ip = Ipv4Addr::new(100, 64, 0, 2);
+        local.set_address(local_ip, clock.clock_millis(), 1);
+        remote.set_address(remote_ip, clock.clock_millis(), 2);
+
+        let to_local = Channel::new();
+        let to_remote = Channel::new();
+        let pause_acks = Cell::new(false);
+        let resume_acks = Signal::<NoopRawMutex, ()>::new();
+        let local_io = GateLink {
+            incoming: &to_local,
+            outgoing: &to_remote,
+            paused: Some((&pause_acks, &resume_acks)),
+        };
+        let remote_io = GateLink {
+            incoming: &to_remote,
+            outgoing: &to_local,
+            paused: None,
+        };
+
+        let scenario = async {
+            let mut listener = remote.listen(2222).unwrap();
+            let (client, server) = tokio::join!(
+                local.connect(&clock, remote_ip, 2222, 49152),
+                listener.accept(),
+            );
+            let mut client = client.unwrap();
+            let mut server = server.unwrap();
+
+            // Warm up congestion window well above 32 KiB on the direct path.
+            let warmup = std::vec![0x11; 192 * 1024];
+            async fn drain_server(
+                expected: usize,
+                server: &mut Stream<'_, '_, 4, 64, VecDeque<Packet>>,
+            ) {
+                let mut buf = std::vec![0u8; 32 * 1024];
+                let mut got = 0;
+                while got < expected {
+                    let n = server.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    got += n;
+                }
+            }
+            tokio::join!(
+                async {
+                    client.write_all(&warmup).await.unwrap();
+                    client.flush().await.unwrap();
+                },
+                drain_server(warmup.len(), &mut server),
+            );
+            assert!(
+                client.transport_metrics().unwrap().congestion_window > DERP_PACED_TX_QUEUE_BYTES
+            );
+
+            // Pause inbound ACKs to local and mark peer relayed: write must cap at 32 KiB.
+            pause_acks.set(true);
+            local.set_peer_relayed(remote_ip, true);
+            let chunk = std::vec![0x22; 128 * 1024];
+            let relayed_written = client.write(&chunk).await.unwrap();
+            assert_eq!(relayed_written, DERP_PACED_TX_QUEUE_BYTES);
+            assert_eq!(
+                client.transport_metrics().unwrap().tx_queued,
+                DERP_PACED_TX_QUEUE_BYTES
+            );
+            {
+                let mut second_write = core::pin::pin!(client.write(&chunk));
+                let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+                assert!(
+                    core::future::Future::poll(second_write.as_mut(), &mut cx).is_pending(),
+                    "relayed peer must not queue beyond 32 KiB while unacknowledged"
+                );
+            }
+
+            // Resume ACKs and drain the 32 KiB flight.
+            pause_acks.set(false);
+            resume_acks.signal(());
+            tokio::join!(
+                async {
+                    client.flush().await.unwrap();
+                },
+                drain_server(relayed_written, &mut server),
+            );
+
+            // Switch back to direct: pausing ACKs now allows scaling well above 32 KiB.
+            pause_acks.set(true);
+            local.set_peer_relayed(remote_ip, false);
+            let direct_written = client.write(&chunk).await.unwrap();
+            assert!(
+                direct_written > DERP_PACED_TX_QUEUE_BYTES,
+                "direct peer should scale above 32 KiB, wrote {direct_written}"
+            );
+
+            pause_acks.set(false);
+            resume_acks.signal(());
+            tokio::join!(
+                async {
+                    client.flush().await.unwrap();
+                    client.shutdown().unwrap();
+                },
+                drain_server(direct_written, &mut server),
+            );
+        };
+
+        tokio::select! {
+            _ = scenario => {},
+            result = local.run(&clock, &local_io) => panic!("local driver stopped: {result:?}"),
+            result = remote.run(&clock, &remote_io) => panic!("remote driver stopped: {result:?}"),
+            _ = tokio::time::sleep(core::time::Duration::from_secs(3)) => panic!("pacing test stalled"),
+        }
     }
 }
